@@ -18,6 +18,7 @@ from diffusion.continuous.guidance import (
     GOOD_U,
     GuidanceConfig,
     GuidedDenoiser,
+    GuidedPrediction,
 )
 
 
@@ -250,6 +251,7 @@ def _apply_edm_churn(
     s_noise: float,
     generator: Optional[torch.Generator] = None,
     eps_out: Optional[list] = None,
+    eps_in: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     EDM Algorithm 2:
@@ -259,6 +261,7 @@ def _apply_edm_churn(
 
     `generator=None` draws from the global RNG stream (default behaviour).
     If `eps_out` is a list, the drawn (scaled) noise is appended to it.
+    `eps_in` (already scaled by S_noise) replaces the draw: the JVP churn draws step i+1's noise at step i.
     """
     if gamma <= 0.0:
         return x, sigma_cur
@@ -266,7 +269,9 @@ def _apply_edm_churn(
     sigma_hat = sigma_cur * (1.0 + float(gamma))
     sigma_delta = (sigma_hat.square() - sigma_cur.square()).clamp_min(0.0).sqrt()
 
-    if generator is None:
+    if eps_in is not None:
+        eps = eps_in
+    elif generator is None:
         eps = torch.randn_like(x) * float(s_noise)
     else:
         eps = torch.randn(
@@ -295,6 +300,64 @@ def _churn_generator(device: torch.device, base_seed: int, step_index: int) -> t
     g = torch.Generator(device=device)
     g.manual_seed(_churn_step_seed(base_seed, step_index))
     return g
+
+
+# -----------------------------------------------------------------------------
+# Covariance-shaped churn ("Can one JVP improve CoBit sampling?", Dec 2026)
+# -----------------------------------------------------------------------------
+# At step i, draw the NEXT step's churn noise xi now and reshape it with the posterior covariance at the current
+# churned state y (sigma_hat):   y_{i+1} = mu + sqrt(h) xi + alpha * b / (2 sqrt h) * C xi,
+# with mu the Euler mean, r = sigma_{i+1}/sigma_hat, b = (1-r)^2, h = S_noise^2 (sigma_hat_{i+1}^2 - sigma_{i+1}^2)
+# the next churn variance, and C xi = sigma_hat^2 J_D(y) xi (one forward-mode JVP; Tweedie: Cov(Z|y) = sigma^2 J_D)
+# or, for the "diag" control, p(1-p) * xi. The sqrt(h) xi term is the next step's ordinary churn (same draw), so
+# alpha = 0 is the current sampler bit for bit.
+
+@dataclass
+class _JVPChurnCfg:
+    kind: str = "jvp"            # jvp | diag
+    alpha: float = 0.0
+    sigma_lo: float = 0.0        # apply only where sigma_i in [sigma_lo, sigma_hi]
+    sigma_hi: float = float("inf")
+    ratio_max: float = float("inf")   # skip steps whose overshoot factor b/(4h) exceeds this
+
+
+def _resolve_jvp_churn(cfg) -> Optional[_JVPChurnCfg]:
+    blk = getattr(getattr(cfg, "evaluation", None), "jvp_churn", None)
+    if blk is None:
+        return None
+    def _f(name, default):
+        v = getattr(blk, name, None)
+        return float(default if v is None else v)
+
+    jc = _JVPChurnCfg(
+        kind=str(getattr(blk, "kind", "jvp")).lower(),
+        alpha=_f("alpha", 0.0),
+        sigma_lo=_f("sigma_lo", 0.0),
+        sigma_hi=_f("sigma_hi", float("inf")),
+        ratio_max=_f("ratio_max", float("inf")),
+    )
+    if jc.kind not in ("jvp", "diag"):
+        raise ValueError(f"jvp_churn.kind must be jvp | diag, got {jc.kind!r}")
+    return jc if jc.alpha != 0.0 else None
+
+
+def _jvp_denoise(gdn, x_state, sigma_eval, tangent, **denoise_kw):
+    """(D(x), J_D(x) @ tangent) in one forward-mode pass through the guided denoiser, self-conditioning input and
+    sigma held fixed. Uses the un-compiled module and the math SDPA kernel (the fused kernels have no forward-AD
+    formula). Single-branch (unguided) only."""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    net = gdn.model
+    gdn.model = getattr(net, "_orig_mod", net)
+    try:
+        def f(xs):
+            return gdn.denoise(xs, sigma_eval, update_sg_cache=False, **denoise_kw).D
+
+        with sdpa_kernel(SDPBackend.MATH):
+            D, JD = torch.func.jvp(f, (x_state,), (tangent.to(x_state.dtype),))
+    finally:
+        gdn.model = net
+    return D, JD
 
 
 # -----------------------------------------------------------------------------
@@ -2119,6 +2182,27 @@ class DDIMSampler:
         overrides = {int(s): dict(v) for s, v in (segment_overrides or {}).items()}
         save_at = set(int(s) for s in (save_states_at or []))
 
+        # Covariance-shaped churn (see _JVPChurnCfg). jc_pending carries step i+1's churn draw and correction.
+        jc = _resolve_jvp_churn(self.cfg)
+        jc_pending = None
+        self.jvp_churn_stats = None
+        if jc is not None:
+            if self.is_cont_tokens or len(branches) > 1 or overrides or apply_score_temp:
+                raise NotImplementedError(
+                    "jvp_churn supports binary bits, unguided sampling, no segment overrides, no score temperature")
+            if not stoch_cfg.enabled:
+                raise ValueError("jvp_churn reshapes the next churn draw, so it needs EDM churn enabled")
+            self.jvp_churn_stats = dict(kind=jc.kind, alpha=jc.alpha, applied=0, skipped=0)
+
+        def _gamma_at(j: int) -> float:   # step j's churn, as the k == 0 branch below computes it
+            g = _compute_edm_gamma(
+                sigmas[j], num_intervals=n_intervals, s_churn=stoch_cfg.s_churn,
+                s_tmin=stoch_cfg.s_tmin, s_tmax=stoch_cfg.s_tmax,
+            ) if stoch_cfg.enabled else 0.0
+            if churn_w is not None and g > 0.0:
+                g = min(g * churn_w[j], math.sqrt(2.0) - 1.0)
+            return g
+
         indices = range(start_index, len(sigmas) - 1)
         if progress:
             indices = tqdm(indices, desc="DDIM Sampler", leave=False)
@@ -2191,6 +2275,12 @@ class DDIMSampler:
                 )
                 eps_list = [] if step_callback is not None else None
 
+                # JVP churn: this step's churn reuses the draw made at step i-1 and adds its correction.
+                jc_eps, jc_corr = None, None
+                if jc_pending is not None and jc_pending[0] == i and k == 0:
+                    _, jc_eps, jc_corr = jc_pending
+                    jc_pending = None
+
                 x_state, sigma_state = _apply_edm_churn(
                     x,
                     sigma_cur,
@@ -2198,7 +2288,10 @@ class DDIMSampler:
                     s_noise=stoch_cfg.s_noise,
                     generator=churn_gen,
                     eps_out=eps_list,
+                    eps_in=jc_eps,
                 )
+                if jc_corr is not None:
+                    x_state = x_state + jc_corr
 
                 if cond_enabled:
                     _clamp_mask_(x_state, prefix_full, prefix_mask)
@@ -2207,14 +2300,34 @@ class DDIMSampler:
                 sigma_eval_next = _ati_shift_sigma_label(sigma_next, sigma_state, ati_eta)
                 h = sigma_next - sigma_state
 
+                # JVP churn: draw step i+1's churn noise now (the same RNG position as drawing it at step i+1, since
+                # nothing in between consumes randomness) and decide whether to correct it.
+                jc_draw = None
+                if jc is not None and i + 1 < len(sigmas) - 1:
+                    g_n = _gamma_at(i + 1)
+                    if g_n > 0.0:
+                        s_n = sigmas[i + 1]
+                        sqrt_hn = float(stoch_cfg.s_noise) * float(
+                            ((s_n * (1.0 + g_n)).square() - s_n.square()).clamp_min(0.0).sqrt())
+                        b_n = (1.0 - float(sigma_next / sigma_state)) ** 2
+                        if (sqrt_hn > 0.0 and jc.sigma_lo <= float(sigma_cur) <= jc.sigma_hi
+                                and b_n / (4.0 * sqrt_hn ** 2) <= jc.ratio_max):
+                            gen_n = (_churn_generator(x.device, churn_noise_seed, i + 1)
+                                     if churn_noise_seed is not None else None)
+                            eps_n = (torch.randn_like(x) if gen_n is None else torch.randn(
+                                x.shape, generator=gen_n, device=x.device, dtype=x.dtype)) * float(stoch_cfg.s_noise)
+                            jc_draw = (eps_n, jc.alpha * b_n / (2.0 * sqrt_hn))
+                            self.jvp_churn_stats["applied"] += 1
+                        else:
+                            self.jvp_churn_stats["skipped"] += 1
+
                 # ------------------------------------------------------------
                 # Evaluate at (x_state, sigma_state) under the guidance policy.
                 # All CFG / AutoGuidance / Self-Guidance algebra lives in
                 # diffusion.continuous.guidance; this loop only consumes the
                 # guided posterior mean.
                 # ------------------------------------------------------------
-                pred = gdn.denoise(
-                    x_state, sigma_eval_cur,
+                den_kw = dict(
                     sc=sc_state,
                     prefix_full=prefix_full, prefix_mask=prefix_mask, null_full=null_full,
                     cond_enabled=cond_enabled,
@@ -2222,6 +2335,20 @@ class DDIMSampler:
                     posterior_temp_target=posterior_temp_target,
                     pt_ctx=pt_ctx,
                 )
+                if jc_draw is not None and jc.kind == "jvp":
+                    xi = jc_draw[0] / float(stoch_cfg.s_noise)
+                    D_j, JD = _jvp_denoise(gdn, x_state, sigma_eval_cur, xi, **den_kw)
+                    pred = GuidedPrediction(D=D_j, D_branches={branches[0]: D_j})
+                    cxi = sigma_state.to(JD.dtype).square() * JD            # C xi = sigma_hat^2 J_D xi
+                else:
+                    pred = gdn.denoise(x_state, sigma_eval_cur, **den_kw)
+                    if jc_draw is not None:                                   # diag control: C ~ diag p(1-p)
+                        p_ = pred.D.to(torch.float32)
+                        cxi = p_ * (1.0 - p_) * (jc_draw[0] / float(stoch_cfg.s_noise))
+                if jc_draw is not None:
+                    corr = (jc_draw[1] * cxi).to(x.dtype)
+                    _zero_mask_(corr, prefix_mask)
+                    jc_pending = (i + 1, jc_draw[0], corr)
                 if guidance_trace is not None:
                     guidance_trace.append({"step": int(i), **pred.diagnostics})
 
@@ -2295,6 +2422,8 @@ class DDIMSampler:
 
         if state_hook is not None and (len(sigmas) - 1) in save_at:
             state_hook(self._snapshot_state(len(sigmas) - 1, sigmas, x, sc_state, branches))
+        if progress and self.jvp_churn_stats is not None:
+            print(f"[jvp_churn] {self.jvp_churn_stats}", flush=True)
 
         # ------------------------------------------------------------
         # Final denoised probabilities
